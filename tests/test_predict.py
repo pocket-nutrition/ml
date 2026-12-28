@@ -3,35 +3,18 @@ from __future__ import annotations
 from typing import Optional
 from unittest.mock import patch
 
-import numpy as np
 import pytest
 from fastapi.testclient import TestClient
-from sklearn.multioutput import MultiOutputRegressor
-from sklearn.preprocessing import OneHotEncoder, StandardScaler
-from xgboost import XGBRegressor
 
 from app.main import app
+from app.router import support_confidence
+from app.schemas import NutritionalResult, RawProfile
+from tests.artifacts import make_artifact
 
 client = TestClient(app)
 
-COOKING_METHODS = ["boiled", "cooked", "fried", "grilled", "roasted", "steamed"]
-FOOD_GROUPS = ["cereal", "fish", "meat", "shellfish", "vegetable"]
-
-FEATURE_COLS = [
-    "energy_kcal", "water_g", "protein_g", "fat_g", "carbohydrates_g", "fiber_g", "sodium_mg",
-]
-TARGET_COLS = [
-    "energy_kcal", "water_g", "protein_g", "fat_g", "carbohydrates_g",
-    "fiber_g", "sugars_g", "calcium_mg", "iron_mg", "magnesium_mg",
-    "sodium_mg", "vitamin_c_mg",
-    "saturated_fat_g", "monounsaturated_fat_g", "polyunsaturated_fat_g",
-    "cholesterol_mg", "potassium_mg", "phosphorus_mg", "zinc_mg",
-    "vitamin_a_ug", "vitamin_d_ug", "vitamin_b6_mg", "vitamin_b12_ug",
-    "niacin_mg",
-]
-
 CHICKEN_PROFILE = {
-    "energy_kcal": 110.0, "water_g": 74.0, "protein_g": 23.0, "fat_g": 1.5,
+    "energy_kcal": 110.0, "water_g": 74.0, "protein_g": 23.0, "fat_g": 2.0,
     "carbohydrates_g": 0.0, "fiber_g": 0.0, "sodium_mg": 63.0,
     "food_group": "meat",
 }
@@ -40,63 +23,7 @@ RICE_PROFILE = {
     "carbohydrates_g": 78.0, "fiber_g": 1.4, "sodium_mg": 2.0,
     "food_group": "cereal",
 }
-BROCCOLI_PROFILE = {
-    "energy_kcal": 34.0, "water_g": 89.0, "protein_g": 2.8, "fat_g": 0.4,
-    "carbohydrates_g": 7.0, "fiber_g": 2.6, "sodium_mg": 33.0,
-    "food_group": "vegetable",
-}
-
-
-def _make_artifact(food_index: Optional[dict] = None) -> dict:
-    ohe_cooking = OneHotEncoder(
-        sparse_output=False, handle_unknown="ignore", categories=[COOKING_METHODS]
-    )
-    ohe_cooking.fit(np.array(COOKING_METHODS).reshape(-1, 1))
-
-    ohe_fg = OneHotEncoder(
-        sparse_output=False, handle_unknown="ignore", categories=[FOOD_GROUPS]
-    )
-    ohe_fg.fit(np.array(FOOD_GROUPS).reshape(-1, 1))
-
-    # 7 raw features + 6 cooking OHE + 5 food_group OHE = 18 total features
-    raw_data = np.array([
-        [110.0, 74.0, 23.0, 1.5, 0.0, 0.0, 63.0],
-        [356.0, 12.0, 7.0, 0.6, 78.0, 1.4, 2.0],
-        [34.0, 89.0, 2.8, 0.4, 7.0, 2.6, 33.0],
-    ], dtype=float)
-    scaler = StandardScaler()
-    raw_scaled = scaler.fit_transform(raw_data)
-
-    cooking_enc = ohe_cooking.transform([["grilled"], ["boiled"], ["steamed"]])
-    fg_enc = ohe_fg.transform([["meat"], ["cereal"], ["vegetable"]])
-    X = np.hstack([raw_scaled, cooking_enc, fg_enc])
-
-    y = np.zeros((3, len(TARGET_COLS)), dtype=float)
-    y[0, :6] = [165.0, 60.0, 31.0, 3.6, 0.0, 0.0]   # chicken grilled
-    y[1, :6] = [130.0, 65.0, 2.5, 0.2, 28.0, 0.4]    # rice boiled
-    y[2, :6] = [25.0, 92.0, 2.0, 0.3, 5.0, 2.0]      # broccoli steamed
-
-    model = MultiOutputRegressor(XGBRegressor(n_estimators=10, max_depth=2, random_state=42, verbosity=0))
-    model.fit(X, y)
-
-    if food_index is None:
-        food_index = {
-            "poulet_filet": CHICKEN_PROFILE,
-            "riz": RICE_PROFILE,
-            "brocoli": BROCCOLI_PROFILE,
-        }
-
-    return {
-        "model": model,
-        "scaler": scaler,
-        "cooking_encoder": ohe_cooking,
-        "food_group_encoder": ohe_fg,
-        "feature_columns": FEATURE_COLS,
-        "target_columns": TARGET_COLS,
-        "food_index": food_index,
-        "known_ingredients": sorted(food_index.keys()),
-        "plant_ingredient_ids": ["brocoli", "riz"],
-    }
+SUGAR_PROFILE = {"energy_kcal": 400.0, "water_g": 0.0, "carbohydrates_g": 100.0, "food_group": "sweetener"}
 
 
 def _with_profile(ingredient_id: str, weight_g: float, profile: dict, measured_state: str = "raw") -> dict:
@@ -105,7 +32,7 @@ def _with_profile(ingredient_id: str, weight_g: float, profile: dict, measured_s
         "ingredient_id": ingredient_id,
         "weight_g": weight_g,
         "measured_state": measured_state,
-        "raw_profile": {**profile, "is_plant": profile.get("food_group") in ("vegetable", "cereal")},
+        "raw_profile": profile,
     }
 
 
@@ -122,246 +49,285 @@ def _meal(
     return payload
 
 
-def test_health():
-    response = client.get("/health")
+def _predict(payload: dict, artifact: Optional[dict] = None) -> dict:
+    with patch("app.router.get_model", return_value=make_artifact() if artifact is None else artifact):
+        response = client.post("/predict", json=payload)
     assert response.status_code == 200
-    assert response.json() == {"status": "ok"}
+    return response.json()
 
 
-def test_predict_returns_prediction_response():
-    response = client.post("/predict", json=_meal())
+# ---------------------------------------------------------------------------
+# Health
+# ---------------------------------------------------------------------------
+
+def test_health_with_a_model_is_ok():
+    with patch("app.main.get_model", return_value=make_artifact()):
+        assert client.get("/health").json() == {"status": "ok", "model_loaded": True}
+
+
+def test_health_without_a_model_says_so_but_stays_up():
+    with patch("app.main.get_model", return_value=None):
+        response = client.get("/health")
     assert response.status_code == 200
-    data = response.json()
-    assert data["cooking_type"] == "grilled"
-    assert isinstance(data["ingredients"], list)
+    assert response.json() == {"status": "no_model", "model_loaded": False}
 
 
-def test_predict_known_ingredient():
-    artifact = _make_artifact()
-    with patch("app.router.get_model", return_value=artifact):
-        response = client.post("/predict", json=_meal())
-    assert response.status_code == 200
-    data = response.json()
-    assert data["result"] is not None
-    assert data["result"]["confidence"] > 0.0
-    assert data["result"]["energy_kcal"] > 0.0
-    assert data["ingredients"][0]["unknown"] is False
+# ---------------------------------------------------------------------------
+# A food studied cooked this way
+# ---------------------------------------------------------------------------
+
+def test_a_studied_food_weighed_raw_keeps_its_nutrients_minus_the_fat_that_melts():
+    body = _predict(_meal())
+
+    result = body["result"]
+    assert body["ingredients"] == [{"ingredient_id": "poulet_filet", "weight_g": 150, "unknown": False}]
+    assert result["protein_g"] == pytest.approx(23.0 * 1.5)
+    # 90 % of the fat is kept; energy loses the 0.2 g that melted, at 9 kcal.
+    assert result["fat_g"] == pytest.approx(1.8 * 1.5)
+    assert result["energy_kcal"] == pytest.approx((110.0 - 1.8) * 1.5)
+    assert result["confidence"] == 1.0
 
 
-def test_predict_weight_scaling():
-    artifact = _make_artifact()
-    with patch("app.router.get_model", return_value=artifact):
-        r100 = client.post("/predict", json=_meal(
-            cooking_type="boiled",
-            ingredients=[_with_profile("riz", 100, RICE_PROFILE)],
-        )).json()
-        r200 = client.post("/predict", json=_meal(
-            cooking_type="boiled",
-            ingredients=[_with_profile("riz", 200, RICE_PROFILE)],
-        )).json()
+def test_a_cooked_weight_is_brought_back_to_the_raw_weight_with_the_yield_of_the_food():
+    cooked = _predict(_meal(ingredients=[_with_profile("poulet_filet", 105, CHICKEN_PROFILE, "cooked")]))
+    raw = _predict(_meal(ingredients=[_with_profile("poulet_filet", 150, CHICKEN_PROFILE)]))
 
-    assert r200["result"]["energy_kcal"] == pytest.approx(r100["result"]["energy_kcal"] * 2, rel=1e-4)
-    assert r200["result"]["protein_g"] == pytest.approx(r100["result"]["protein_g"] * 2, rel=1e-4)
+    # 105 g grilled at a yield of 0.7 came from 150 g raw.
+    assert cooked["result"]["protein_g"] == pytest.approx(raw["result"]["protein_g"])
+    assert cooked["result"]["confidence"] == 1.0
 
 
-def test_predict_unknown_cooking_method_reduces_confidence():
-    artifact = _make_artifact()
-    with patch("app.router.get_model", return_value=artifact):
-        known = client.post("/predict", json=_meal(cooking_type="grilled")).json()
-        unknown = client.post("/predict", json=_meal(cooking_type="microwaved")).json()
-    assert known["result"]["confidence"] > unknown["result"]["confidence"]
+def test_water_follows_the_weight_the_food_lost():
+    result = _predict(_meal(ingredients=[_with_profile("poulet_filet", 100, CHICKEN_PROFILE)]))["result"]
+
+    # 70 g cooked, minus 26 g of dry matter and fat, plus the 0.2 g of fat gone.
+    assert result["water_g"] == pytest.approx(70.0 - 26.0 + 0.2)
 
 
-_EMPTY_PROFILE = {"food_group": "other"}  # resolved, but no nutrient value at all
+def test_weight_scales_the_answer():
+    small = _predict(_meal(ingredients=[_with_profile("poulet_filet", 100, CHICKEN_PROFILE)]))["result"]
+    large = _predict(_meal(ingredients=[_with_profile("poulet_filet", 300, CHICKEN_PROFILE)]))["result"]
+
+    assert large["energy_kcal"] == pytest.approx(3 * small["energy_kcal"])
+
+
+def test_a_nutrient_the_profile_lacks_is_not_invented():
+    result = _predict(_meal())["result"]
+
+    assert result["sodium_mg"] == pytest.approx(63.0 * 1.5)
+    assert result["vitamin_c_mg"] is None
+    assert result["cholesterol_mg"] is None
+
+
+def test_a_profile_holds_the_nutrients_of_the_answer_and_the_food_group_only():
+    assert set(RawProfile.model_fields) - {"food_group"} == set(NutritionalResult.model_fields) - {"confidence"}
+
+
+def test_nutrient_retention_of_the_food_is_applied():
+    artifact = make_artifact(cooking_vectors={"poulet_filet": {"grilled": {"retention": {"sodium_mg": 0.5}}}})
+
+    result = _predict(_meal(ingredients=[_with_profile("poulet_filet", 100, CHICKEN_PROFILE)]), artifact)["result"]
+
+    assert result["sodium_mg"] == pytest.approx(31.5)
+
+
+# ---------------------------------------------------------------------------
+# A food nobody studied cooked this way
+# ---------------------------------------------------------------------------
+
+def test_an_unstudied_food_takes_the_estimate_of_its_food_group():
+    body = _predict(_meal(ingredients=[_with_profile("autruche", 75, CHICKEN_PROFILE, "cooked")]))
+
+    result = body["result"]
+    # 75 g grilled at the usual 0.75 of meats came from 100 g raw, which kept 80 % of its fat.
+    assert result["protein_g"] == pytest.approx(23.0)
+    assert result["fat_g"] == pytest.approx(1.6)
+    # Well-studied group, but the yield is not the food's own.
+    assert result["confidence"] == pytest.approx(0.9)
+
+
+def test_a_yield_borrowed_from_a_neighbouring_method_lowers_the_confidence():
+    artifact = make_artifact(yield_factors={"poulet_filet": {"roasted": 0.6}}, cooking_vectors={})
+
+    result = _predict(_meal(ingredients=[_with_profile("poulet_filet", 60, CHICKEN_PROFILE, "cooked")]), artifact)["result"]
+
+    assert result["protein_g"] == pytest.approx(23.0)
+    assert result["confidence"] == pytest.approx(0.9)
+
+
+def test_a_food_group_nobody_studied_cooked_is_served_unchanged_with_a_low_confidence():
+    body = _predict(_meal(ingredients=[_with_profile("sucre", 50, SUGAR_PROFILE, "cooked")]))
+
+    assert body["result"]["energy_kcal"] == pytest.approx(200.0)
+    assert body["result"]["confidence"] == pytest.approx(0.7)
+
+
+def test_a_thinly_studied_group_answers_with_a_confidence_in_proportion():
+    artifact = make_artifact(example_support={"meat": {"grilled": 2}})
+
+    result = _predict(_meal(ingredients=[_with_profile("autruche", 100, CHICKEN_PROFILE)]), artifact)["result"]
+
+    assert result["confidence"] == pytest.approx(0.775)
+
+
+def test_an_unknown_cooking_method_is_answered_as_cooked_with_a_lower_confidence():
+    artifact = make_artifact(yield_factors={"poulet_filet": {"cooked": 0.8}}, cooking_vectors={})
+
+    body = _predict(_meal(cooking_type="microwaved"), artifact)
+
+    assert body["cooking_type"] == "microwaved"
+    assert body["result"]["protein_g"] == pytest.approx(23.0 * 1.5)
+    assert body["result"]["confidence"] == pytest.approx(0.8)
+
+
+# ---------------------------------------------------------------------------
+# Unknown ingredients, missing model, meals
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("cooking_type", ["grilled", "raw"])
+def test_an_ingredient_without_profile_is_unknown_and_gives_no_result(cooking_type):
+    body = _predict(_meal(cooking_type=cooking_type, ingredients=[{"ingredient_id": "mystere", "weight_g": 100}]))
+
+    assert body["result"] is None
+    assert body["ingredients"][0]["unknown"] is True
 
 
 @pytest.mark.parametrize("cooking_type", ["grilled", "raw"])
-def test_predict_unknown_ingredient_returns_no_result(cooking_type):
-    # Without a raw profile there is nothing to transform: the service must not
-    # invent values from an all-zero feature vector.
-    artifact = _make_artifact()
-    meal = {
-        "cooking_type": cooking_type,
-        "ingredients": [{"ingredient_id": "zzqx", "weight_g": 100}],
-    }
-    with patch("app.router.get_model", return_value=artifact):
-        response = client.post("/predict", json=meal).json()
-    assert response["ingredients"][0]["unknown"] is True
-    assert response["result"] is None
+def test_a_profile_without_any_nutrient_is_unknown(cooking_type):
+    empty = {"ingredient_id": "mystere", "weight_g": 100, "raw_profile": {"food_group": "meat"}}
+
+    body = _predict(_meal(cooking_type=cooking_type, ingredients=[empty]))
+
+    assert body["result"] is None
+    assert body["ingredients"][0]["unknown"] is True
 
 
-@pytest.mark.parametrize("cooking_type", ["grilled", "raw"])
-def test_predict_profile_without_any_nutrient_is_unknown(cooking_type):
-    artifact = _make_artifact()
-    meal = _meal(cooking_type=cooking_type, ingredients=[_with_profile("zzqx", 100, _EMPTY_PROFILE)])
-    with patch("app.router.get_model", return_value=artifact):
-        response = client.post("/predict", json=meal).json()
-    assert response["ingredients"][0]["unknown"] is True
-    assert response["result"] is None
-
-
-def test_predict_unknown_ingredient_contributes_nothing_to_meal_total():
-    artifact = _make_artifact()
-    known_only = _meal(ingredients=[_with_profile("poulet_filet", 150, CHICKEN_PROFILE)])
-    mixed = _meal(ingredients=[
+def test_an_unknown_ingredient_adds_nothing_and_lowers_the_meal_confidence():
+    alone = _predict(_meal())["result"]
+    mixed = _predict(_meal(ingredients=[
         _with_profile("poulet_filet", 150, CHICKEN_PROFILE),
-        {"ingredient_id": "zzqx", "weight_g": 100},
-    ])
-    with patch("app.router.get_model", return_value=artifact):
-        alone = client.post("/predict", json=known_only).json()
-        both = client.post("/predict", json=mixed).json()
-    assert [i["unknown"] for i in both["ingredients"]] == [False, True]
-    assert both["result"]["energy_kcal"] == pytest.approx(alone["result"]["energy_kcal"])
-    assert both["result"]["confidence"] < alone["result"]["confidence"]
+        {"ingredient_id": "mystere", "weight_g": 100},
+    ]))
+
+    assert mixed["result"]["energy_kcal"] == pytest.approx(alone["energy_kcal"])
+    assert mixed["result"]["confidence"] == pytest.approx((1.0 + 0.7) / 2)
+    assert [i["unknown"] for i in mixed["ingredients"]] == [False, True]
 
 
-def test_predict_unknown_ingredient_still_predicts():
-    artifact = _make_artifact(food_index={})  # no known ingredients
-    with patch("app.router.get_model", return_value=artifact):
-        response = client.post("/predict", json=_meal())
-    assert response.status_code == 200
-    data = response.json()
-    assert data["result"] is not None
-    assert data["result"]["energy_kcal"] is not None
-
-
-def test_predict_no_model_returns_null_result():
+def test_without_a_model_there_is_no_result():
     with patch("app.router.get_model", return_value=None):
-        response = client.post("/predict", json=_meal())
-    assert response.status_code == 200
-    assert response.json()["result"] is None
+        body = client.post("/predict", json=_meal()).json()
+
+    assert body["result"] is None
 
 
-def test_predict_cooking_duration_echoed():
-    artifact = _make_artifact()
-    with patch("app.router.get_model", return_value=artifact):
-        response = client.post("/predict", json=_meal(cooking_duration_min=20.0))
-    assert response.json()["cooking_duration_min"] == 20.0
+def test_cooking_duration_is_echoed():
+    assert _predict(_meal(cooking_duration_min=20))["cooking_duration_min"] == 20
 
 
-def test_predict_multiple_ingredients_sums_nutrients():
-    artifact = _make_artifact()
-    with patch("app.router.get_model", return_value=artifact):
-        single = client.post("/predict", json=_meal(
-            cooking_type="grilled",
-            ingredients=[_with_profile("poulet_filet", 150, CHICKEN_PROFILE)],
-        )).json()
-        multi = client.post("/predict", json=_meal(
-            cooking_type="grilled",
-            ingredients=[
-                _with_profile("poulet_filet", 150, CHICKEN_PROFILE),
-                _with_profile("poulet_filet", 150, CHICKEN_PROFILE),
-            ],
-        )).json()
-    assert multi["result"]["energy_kcal"] == pytest.approx(single["result"]["energy_kcal"] * 2, rel=1e-4)
-    assert len(multi["ingredients"]) == 2
+def test_the_ingredients_of_a_meal_are_summed():
+    chicken = _predict(_meal())["result"]
+    rice = _predict(_meal(cooking_type="grilled", ingredients=[_with_profile("riz", 80, RICE_PROFILE)]))["result"]
+    both = _predict(_meal(ingredients=[
+        _with_profile("poulet_filet", 150, CHICKEN_PROFILE),
+        _with_profile("riz", 80, RICE_PROFILE),
+    ]))["result"]
+
+    assert both["energy_kcal"] == pytest.approx(chicken["energy_kcal"] + rice["energy_kcal"])
+    assert both["carbohydrates_g"] == pytest.approx(78.0 * 0.8)
 
 
-def test_predict_plant_cholesterol_zeroed():
-    artifact = _make_artifact()
-    with patch("app.router.get_model", return_value=artifact):
-        response = client.post("/predict", json=_meal(
-            cooking_type="steamed",
-            ingredients=[_with_profile("brocoli", 100, BROCCOLI_PROFILE)],
-        )).json()
-    assert response["result"]["cholesterol_mg"] == 0.0
-    assert response["result"]["vitamin_b12_ug"] == 0.0
+def test_absorbed_result_applies_the_absorption_factors_of_the_food():
+    artifact = make_artifact(absorption_factors={"poulet_filet": {"protein_g": 0.9}})
+
+    body = _predict(_meal(), artifact)
+
+    assert body["absorbed_result"]["protein_g"] == pytest.approx(body["result"]["protein_g"] * 0.9)
+    assert body["absorbed_result"]["energy_kcal"] == pytest.approx(body["result"]["energy_kcal"])
+    assert _predict(_meal())["absorbed_result"] is None
 
 
-def test_predict_sodium_clamped():
-    artifact = _make_artifact()
-    chicken_high_sodium = {**CHICKEN_PROFILE, "sodium_mg": 100.0}
-    with patch("app.router.get_model", return_value=artifact):
-        response = client.post("/predict", json=_meal(
-            cooking_type="grilled",
-            ingredients=[_with_profile("poulet_filet", 100, chicken_high_sodium)],
-        )).json()
-    # sodium_mg ≤ raw_sodium_mg × 1.5 × (100/100) = 150 mg
-    assert response["result"]["sodium_mg"] <= 150.0
+# ---------------------------------------------------------------------------
+# Confidence follows the number of foods studied
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    ("support", "reference", "group", "method", "expected"),
+    [
+        ({"meat": {"grilled": 58}}, 8.0, "meat", "grilled", 1.0),           # well above the usual
+        ({"meat": {"grilled": 8}}, 8.0, "meat", "grilled", 1.0),            # exactly the usual
+        ({"baked_good": {"roasted": 2}}, 8.0, "baked_good", "roasted", 0.775),  # a quarter of it
+        ({"meat": {"grilled": 58}}, 8.0, "dairy", "grilled", 0.7),          # group never seen
+        ({"meat": {"grilled": 58}}, 8.0, "meat", "steamed", 0.7),           # method never seen for it
+    ],
+)
+def test_support_confidence(support, reference, group, method, expected):
+    artifact = {"example_support": support, "example_support_reference": reference}
+
+    assert support_confidence(artifact, group, method) == pytest.approx(expected)
 
 
-class _FixedModel:
-    """Stand-in regressor returning one fixed per-100 g-raw prediction."""
-
-    def __init__(self, values: dict):
-        self._row = [values.get(col, 0.0) for col in TARGET_COLS]
-
-    def predict(self, X):
-        return np.array([self._row] * len(X), dtype=float)
+@pytest.mark.parametrize("artifact", [{}, {"example_support": {}, "example_support_reference": 0.0}])
+def test_support_confidence_of_a_model_without_the_counts_is_full(artifact):
+    assert support_confidence(artifact, "meat", "grilled") == 1.0
 
 
-def test_lean_meat_grilled_fat_is_not_raised_above_the_model_prediction():
-    # Targets are per 100 g of raw input: grilling renders fat out, it cannot add fat per raw
-    # gram. The former floor (raw fat x 1.8) assumed per-cooked values and inflated fat.
-    artifact = {**_make_artifact(), "model": _FixedModel({"energy_kcal": 110.0, "protein_g": 23.0, "fat_g": 1.2})}
-    meal = _meal(cooking_type="grilled", ingredients=[_with_profile("poulet_filet", 100, CHICKEN_PROFILE)])
-    with patch("app.router.get_model", return_value=artifact):
-        result = client.post("/predict", json=meal).json()["result"]
-    assert result["fat_g"] == pytest.approx(1.2)
+def test_a_raw_food_keeps_its_confidence_whatever_the_examples():
+    result = _predict(_meal(cooking_type="raw"), make_artifact(example_support={}))["result"]
+
+    assert result["confidence"] == 1.0
+    assert result["fat_g"] == pytest.approx(2.0 * 1.5)  # raw: nothing melts
 
 
-class _RecordingModel(_FixedModel):
-    """Fixed prediction that also keeps the feature matrix it was called with."""
+# --- a profile without energy is not an answer -----------------------------------
 
-    def predict(self, X):
-        self.last_X = np.array(X, dtype=float)
-        return super().predict(X)
+def _raw_meal(ingredient_id: str) -> dict:
+    return _meal(cooking_type="raw", ingredients=[{"ingredient_id": ingredient_id, "weight_g": 100}])
 
 
-def test_missing_raw_nutrient_reaches_the_model_as_missing_not_zero():
-    # Training imputes a missing raw nutrient (median) or lets XGBoost route NaN; feeding 0.0
-    # instead tells the model the food has none of it.
-    model = _RecordingModel({"energy_kcal": 110.0})
-    artifact = {**_make_artifact(), "model": model}
-    profile = {k: v for k, v in CHICKEN_PROFILE.items() if k != "sodium_mg"}
-    meal = _meal(cooking_type="grilled", ingredients=[_with_profile("poulet_filet", 100, profile)])
-    with patch("app.router.get_model", return_value=artifact):
-        assert client.post("/predict", json=meal).status_code == 200
-    sodium_idx = FEATURE_COLS.index("sodium_mg")
-    assert np.isnan(model.last_X[0, sodium_idx])
-    assert not np.isnan(model.last_X[0, FEATURE_COLS.index("protein_g")])
+def test_a_food_the_model_only_knows_without_energy_is_unknown():
+    # Green papaya: one source row with protein and water, no energy. The caller sends no
+    # profile for it, and the profile kept from training must not be served as 0 kcal.
+    artifact = make_artifact(raw_index={"green_papaya": {"protein_g": 0.67, "water_g": 90.4}})
+
+    body = _predict(_raw_meal("green_papaya"), artifact)
+
+    assert body["result"] is None
+    assert body["ingredients"][0]["unknown"] is True
 
 
-def _cooked_chicken_meal() -> dict:
-    # 100 g weighed AFTER grilling; the model works per 100 g of raw input.
-    return _meal(cooking_type="grilled", ingredients=[
-        _with_profile("poulet_filet", 100, CHICKEN_PROFILE, measured_state="cooked"),
-    ])
+def test_a_food_the_model_knows_with_energy_is_still_answered_without_a_profile():
+    artifact = make_artifact(raw_index={"papaya": {"energy_kcal": 46.0, "protein_g": 0.7}})
+
+    assert _predict(_raw_meal("papaya"), artifact)["result"]["energy_kcal"] == pytest.approx(46.0)
 
 
-def _yield_artifact(yield_factors=None, group_yield_factors=None) -> dict:
-    artifact = {**_make_artifact(), "model": _FixedModel({"energy_kcal": 100.0})}
-    if yield_factors is not None:
-        artifact["yield_factors"] = yield_factors
-    if group_yield_factors is not None:
-        artifact["group_yield_factors"] = group_yield_factors
-    return artifact
+# ---------------------------------------------------------------------------
+# Alcohol
+# ---------------------------------------------------------------------------
+
+WINE_PROFILE = {"energy_kcal": 80.0, "water_g": 87.0, "alcohol_g": 9.9, "food_group": "alcohol"}
 
 
-def test_cooked_weight_uses_the_food_group_yield_when_the_ingredient_has_none():
-    artifact = _yield_artifact(group_yield_factors={"meat": {"grilled": 0.5}})
-    with patch("app.router.get_model", return_value=artifact):
-        result = client.post("/predict", json=_cooked_chicken_meal()).json()["result"]
-    # 100 g cooked / 0.5 = 200 g raw → 2 × the per-100 g-raw prediction.
-    assert result["energy_kcal"] == pytest.approx(200.0)
+@pytest.mark.parametrize("cooking_type", ["raw", "boiled"])
+def test_alcohol_is_scaled_to_the_portion_and_left_as_it_is_by_cooking(cooking_type):
+    body = _predict(_meal(cooking_type, [_with_profile("red_wine", 150, WINE_PROFILE)]))
+
+    assert body["result"]["alcohol_g"] == pytest.approx(9.9 * 1.5)
 
 
-def test_ingredient_yield_takes_precedence_over_the_food_group_yield():
-    artifact = _yield_artifact(
-        yield_factors={"poulet_filet": {"grilled": 0.8}},
-        group_yield_factors={"meat": {"grilled": 0.5}},
-    )
-    with patch("app.router.get_model", return_value=artifact):
-        result = client.post("/predict", json=_cooked_chicken_meal()).json()["result"]
-    assert result["energy_kcal"] == pytest.approx(125.0)
+@pytest.mark.parametrize("cooking_type", ["raw", "grilled"])
+def test_alcohol_nobody_measured_is_unknown_and_a_measured_zero_is_zero(cooking_type):
+    unknown = _predict(_meal(cooking_type))
+    zero = _predict(_meal(cooking_type, [_with_profile("poulet_filet", 150, {**CHICKEN_PROFILE, "alcohol_g": 0.0})]))
+
+    assert unknown["result"]["alcohol_g"] is None
+    assert zero["result"]["alcohol_g"] == 0.0
 
 
-def test_cooked_weight_without_any_yield_lowers_confidence_instead_of_failing():
-    with patch("app.router.get_model", return_value=_yield_artifact(yield_factors={"poulet_filet": {"grilled": 0.8}})):
-        with_yield = client.post("/predict", json=_cooked_chicken_meal()).json()["result"]
-    with patch("app.router.get_model", return_value=_yield_artifact()):
-        response = client.post("/predict", json=_cooked_chicken_meal())
-    assert response.status_code == 200
-    without = response.json()["result"]
-    assert without["energy_kcal"] == pytest.approx(100.0)  # weight taken as raw, as before
-    assert without["confidence"] < with_yield["confidence"]
+def test_an_alcohol_retention_of_the_artifact_applies():
+    artifact = make_artifact(cooking_vectors={"red_wine": {"boiled": {"retention": {"alcohol_g": 0.4}}}})
+
+    body = _predict(_meal("boiled", [_with_profile("red_wine", 100, WINE_PROFILE)]), artifact)
+
+    assert body["result"]["alcohol_g"] == pytest.approx(3.96)

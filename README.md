@@ -137,24 +137,19 @@ Response body (`PredictionResponse`):
   absorption factors (e.g. bioavailability), when the model artifact provides them for
   at least one ingredient; otherwise `null`.
 
-Compared to v1, this service additionally applies biological plausibility clamps (fat/protein
-concentration caps by cooking method, carbohydrate conservation, sodium clamping, an Atwater
-energy sanity check) and supports a `cooked_normalized_profiles` lookup in the model artifact
-for ingredient/method pairs with a precomputed cooked profile, bypassing model inference for
-those cases.
+A food studied with this cooking method is answered from its own studies; any other food is
+answered from what is known of its food group, with a lower `confidence` where few foods of the
+group were studied. The model comes from [pocket-nutrition/ingest](https://github.com/pocket-nutrition/ingest),
+and the service replays a few of its answers at startup to check that both sides compute the same.
 
 See `app/schemas.py` for the full list of nutrient fields supported on `raw_profile` and
-`result`, and `CLAUDE.md` for architecture notes and conventions.
+`result`, and `AGENTS.md` for architecture notes and conventions.
 
-## Using with Claude Code
+## Using a coding agent
 
-This project includes a [CLAUDE.md](CLAUDE.md) that gives Claude Code full context on the
+This project includes an [AGENTS.md](AGENTS.md) that gives coding agents full context on the
 service's architecture, API contract, and conventions (including the "no hardcoded
 nutritional data" rule).
-
-```bash
-claude    # Start Claude Code — reads CLAUDE.md automatically
-```
 
 ## Contributing
 

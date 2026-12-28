@@ -61,7 +61,7 @@ add one.
 
 ## No hardcoded nutritional data
 
-Read the "No hardcoded nutritional data" section in [CLAUDE.md](CLAUDE.md) before touching
+Read the "No hardcoded nutritional data" section in [AGENTS.md](AGENTS.md) before touching
 `app/router.py`. This service is a pure cooking-transform function — it must not gain
 per-ingredient constant dictionaries or bypass blocks. Fixes to nutritional data belong in
 the training pipeline that produces the model artifact this service loads, not in this repo.

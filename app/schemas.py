@@ -30,11 +30,11 @@ class RawProfile(BaseModel):
     vitamin_b6_mg: Optional[float] = None
     vitamin_b12_ug: Optional[float] = None
     niacin_mg: Optional[float] = None
+    alcohol_g: Optional[float] = None
     food_group: str = "other"
-    is_plant: bool = False
 
     def as_nutrient_dict(self) -> Dict[str, Any]:
-        return self.model_dump(exclude={"food_group", "is_plant"})
+        return self.model_dump(exclude={"food_group"})
 
 
 class IngredientInput(BaseModel):
@@ -81,6 +81,7 @@ class NutritionalResult(BaseModel):
     vitamin_b6_mg: Optional[float] = None
     vitamin_b12_ug: Optional[float] = None
     niacin_mg: Optional[float] = None
+    alcohol_g: Optional[float] = None
     confidence: float = Field(ge=0.0, le=1.0, description="Model confidence coefficient")
 
 

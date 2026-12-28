@@ -24,7 +24,7 @@ Any alternative solutions or features you've considered.
 ## Scope check
 
 - [ ] This does not require this service to hold or hardcode nutritional data (see the
-      "No hardcoded nutritional data" section in `CLAUDE.md`) — this service is a pure
+      "No hardcoded nutritional data" section in `AGENTS.md`) — this service is a pure
       cooking-transform function.
 - [ ] This does not require this service to query a database — it is intentionally stateless.
 

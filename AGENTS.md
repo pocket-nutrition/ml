@@ -1,12 +1,10 @@
-# CLAUDE.md
-
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+# AGENTS.md
 
 ## What this service does
 
-`pocket-nutrition-ml` is a **Python FastAPI service** that returns probabilistic nutritional profiles for a meal after cooking. It is designed to be called by an upstream API gateway.
+[`ml`](https://github.com/pocket-nutrition/ml) is a **Python FastAPI service** that returns probabilistic nutritional profiles for a meal after cooking. It is designed to be called by an upstream API gateway.
 
-The caller supplies the **raw nutritional profile** of each ingredient (per 100 g, read by the API from the Elasticsearch `product_search` index built by the ingest pipeline). The service applies cooking physics via a trained regression model and returns the post-cooking values.
+The caller supplies the **raw nutritional profile** of each ingredient (per 100 g, read by the API from the Elasticsearch `product_search` index built by the ingest pipeline). The service applies cooking physics via the trained cooking model and returns the post-cooking values.
 
 The ML service does **not** query any database. It is a pure cooking-transform function.
 
@@ -48,14 +46,15 @@ POST /predict
 }
 ```
 
-`raw_profile` **must always be supplied** by the caller. If it is `None`, or every nutrient in it is null, the ingredient is marked `unknown: true` and contributes no nutrients (it only lowers the meal confidence) — the service never predicts from an empty profile. When every ingredient of a meal is unknown, `result` is `null`. The responsibility for resolving `raw_profile` (from `product_search`: Ciqual/McCance/USDA via the knowledge mappings, or Open Food Facts) belongs exclusively to the API (`pocket-nutrition/api`).
+`raw_profile` **must always be supplied** by the caller. If it is `None`, or every nutrient in it is null, the ingredient is marked `unknown: true` and contributes no nutrients (it only lowers the meal confidence) — the service never predicts from an empty profile. When every ingredient of a meal is unknown, `result` is `null`. The responsibility for resolving `raw_profile` (from `product_search`: Ciqual/McCance/USDA via the knowledge mappings, or Open Food Facts) belongs exclusively to the API ([`api`](https://github.com/pocket-nutrition/api)).
 
 ## Architecture
 
 ```
 app/
   main.py      # FastAPI app + lifespan (loads model on startup)
-  router.py    # POST /predict — builds feature vector, model inference, sums across ingredients
+  router.py    # POST /predict — cooks each ingredient, sums them, computes the confidence
+  cooking.py   # applies the model; same file as pipeline/cooking.py in pocket-nutrition/ingest
   lookup.py    # is_known_ingredient() + resolve_cooking_method()
   model.py     # joblib artifact loader — get_model() returns None if artifact missing
   schemas.py   # Pydantic MealInput / RawProfile / PredictionResponse
@@ -107,11 +106,11 @@ pipeline that produces `model.joblib`:
 
 | Problem | Wrong fix | Right fix |
 |---------|-----------|-----------|
-| Ingredient raw values differ from Ciqual 2025 | Hardcode values in `router.py` | Update `pocket-nutrition/data` with the new Ciqual release and retrain |
-| Model predicts wrong cooked values | Hardcode cooked values in `router.py` | Add/fix cooking relationship YAMLs in `pocket-nutrition/knowledge`, retrain via `pocket-nutrition/ingest` |
-| Ingredient not in model's known set | Hardcode raw profile in `router.py` | Add ingredient YAML to `pocket-nutrition/knowledge`, add source mapping, retrain |
-| Specific ingredient+method always wrong | Patch result in `router.py` | Fix the training pair in `pipeline/transform.py` of `pocket-nutrition/ingest` or add a yield factor |
+| Ingredient raw values differ from Ciqual 2025 | Hardcode values in `router.py` | Update [`data`](https://github.com/pocket-nutrition/data) with the new Ciqual release and retrain |
+| Model predicts wrong cooked values | Hardcode cooked values in `router.py` | Add/fix cooking relationship YAMLs in [`knowledge`](https://github.com/pocket-nutrition/knowledge), retrain via [`ingest`](https://github.com/pocket-nutrition/ingest) |
+| Ingredient not in model's known set | Hardcode raw profile in `router.py` | Add ingredient YAML to [`knowledge`](https://github.com/pocket-nutrition/knowledge), add source mapping, retrain |
+| Specific ingredient+method always wrong | Patch result in `router.py` | Fix the source mappings of the food, or add a measured yield, in [`knowledge`](https://github.com/pocket-nutrition/knowledge) |
 
 All predictions and training targets are **per 100 g of RAW input**. A cooked weight is converted to its raw equivalent with the ingredient's yield before scaling. Never express targets per 100 g cooked: that applies the yield twice.
 
-The artifact must contain `model`, `scaler`, `feature_columns` and `target_columns`; `load_model()` refuses to start otherwise.
+The artifact must contain the keys listed in `_REQUIRED_KEYS` (`app/model.py`); `load_model()` refuses to start otherwise.
